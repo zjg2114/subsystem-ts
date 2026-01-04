@@ -1,0 +1,213 @@
+---
+# 挂载日志文件PV
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: chis-zyjk-mgmt-plat-web-logs
+  labels:
+    app: chis-zyjk-mgmt-plat-web # 添加与PVC匹配的标签
+    type: logs
+spec:
+  capacity:
+    storage: 512Mi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  nfs:
+    path: /volume1/k8s-nfs/cpyf-chis-zyjk-v2/logs
+    server: 10.88.99.217
+---
+# 挂载日志文件PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chis-zyjk-mgmt-plat-web-logs
+  namespace: cpyf-chis-zyjk-v2-test
+  labels:
+    app: chis-zyjk-mgmt-plat-web # 与PV的标签匹配
+    type: logs
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 256Mi
+  selector:
+    matchLabels:
+      app: chis-zyjk-mgmt-plat-web
+      type: logs
+---
+# 挂载配置文件PV
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: chis-zyjk-mgmt-plat-web-config
+  labels:
+    app: chis-zyjk-mgmt-plat-web
+    type: config
+spec:
+  capacity:
+    # 配置文件通常不需要太大空间
+    storage: 256Mi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  nfs:
+    path: /volume1/k8s-nfs/cpyf-chis-zyjk-v2/config
+    server: 10.88.99.217
+---
+# 挂载配置文件PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chis-zyjk-mgmt-plat-web-config
+  namespace: cpyf-chis-zyjk-v2-test
+  labels:
+    app: chis-zyjk-mgmt-plat-web
+    type: config
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 256Mi
+  selector:
+    matchLabels:
+      app: chis-zyjk-mgmt-plat-web
+      type: config
+---
+# 部署应用
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # 部署的名称，在命名空间内必须唯一
+  name: chis-zyjk-mgmt-plat-web
+  namespace: cpyf-chis-zyjk-v2-test
+  labels:
+    # 设定标签，用于后面资源选择
+    app: chis-zyjk-mgmt-plat-web
+    k8s.kuboard.cn/layer: mgmt-plat-web
+    environment: dev
+spec:
+  # 定义4个pod
+  replicas: 1
+  selector:
+    matchLabels:
+      # 所有带有app = chis-zyjk-mgmt-plat-web 标签的 Pod 都被认为是该 Deployment 的一部分
+      app: chis-zyjk-mgmt-plat-web
+  template:
+    metadata:
+      labels:
+        # 确保创建的副本pod也带有同样标签
+        app: chis-zyjk-mgmt-plat-web
+    spec:
+      # 定义pod内要运行的容器，容器名称在pod内要唯一，以数组的方式列出来，
+      containers:
+        # 定义容器名称，在该pod内唯一
+        - name: chis-zyjk-mgmt-plat-web-container
+          env:
+            - name: TZ
+              value: Asia/Shanghai
+          image: 10.88.87.88/cpyf-chis-zyjk-v2/chis-zyjk-mgmt-plat-web:0.0.4
+          imagePullPolicy: Always
+          ports:
+            # 容器内部的监听端口
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: '100m'
+              memory: '256Mi'
+            limits:
+              cpu: '1000m'
+              memory: '512Mi'
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              # 就绪探针 请求端口
+              port: 80
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              # 存活探针 请求端口
+              port: 80
+            initialDelaySeconds: 45
+            periodSeconds: 20
+          volumeMounts:
+            # 挂载日志目录
+            - name: logs-volume
+              mountPath: /app/logs
+            # 挂载配置目录（仅挂载config）
+            - name: config-volume
+              mountPath: /usr/share/nginx/html/config
+              subPath: config
+      volumes:
+        # 定义宿主机日志文件
+        - name: logs-volume
+          persistentVolumeClaim:
+            claimName: chis-zyjk-mgmt-plat-web-logs
+        # 定义宿主机配置文件
+        - name: config-volume
+          persistentVolumeClaim:
+            claimName: chis-zyjk-mgmt-plat-web-config
+      imagePullSecrets:
+        # 设定配置的密文名称
+        - name: harbor
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - chis-zyjk-mgmt-plat-web
+                topologyKey: kubernetes.io/hostname
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  # 服务的名称，在当前空间唯一
+  name: chis-zyjk-mgmt-plat-web
+  namespace: cpyf-chis-zyjk-v2-test
+spec:
+  type: NodePort
+  selector:
+    # 仅带有chis-zyjk-mgmt-plat-web标签的pod与当前服务挂钩
+    app: chis-zyjk-mgmt-plat-web
+  ports:
+    - protocol: TCP
+      # 服务暴露在集群内部的端口
+      port: 80
+      # 服务将流量转发到pod的80端口
+      targetPort: 80
+      nodePort: 30569
+# ---
+
+# apiVersion: networking.k8s.io/v1
+# kind: Ingress
+# metadata:
+#   # 定义入口名称，在当前命名空间唯一
+#   name: chis-zyjk-mgmt-plat-web-ingress
+#   namespace: cpyf-chis-zyjk-v2-test
+#   annotations:
+#     nginx.ingress.kubernetes.io/rewrite-target: /
+#     nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+# spec:
+#   ingressClassName: nginx
+#   rules:
+#     # 外部访问时的主机名
+#   - host: chis-zyjk-mgmt-plat-web.zyjk.com
+#     http:
+#       paths:
+#       - path: /
+#         pathType: Prefix
+#         backend:
+#           service:
+#             name: chis-zyjk-mgmt-plat-web-service
+#             port:
+#               number: 80

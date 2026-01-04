@@ -1,0 +1,13 @@
+@use 'way-ui/styles/base';
+@use 'global' as *;
+
+.clearfix {
+  &::after {
+    display: block;
+    height: 0;
+    clear: both;
+    font-size: 0;
+    visibility: hidden;
+    content: ' ';
+  }
+}

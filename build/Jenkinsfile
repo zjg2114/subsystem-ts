@@ -1,0 +1,164 @@
+//git的凭证
+def git_auth = "5e70980a-f6ff-441c-be8f-dce768ee4ade"
+//Harbor私服地址
+def harbor_url = "10.88.87.88"
+//Harbor的项目名称
+def harbor_project_name = "${BRANCH_NAME}"
+//Harbor的凭证
+def harbor_auth = "bec32b67-e87c-4959-8425-7ba7a804f358"
+//定义项目名称
+def project = "chis-zyjk-mgmt-plat-web"
+//定义tag
+def tag="${tag}"
+
+
+
+
+pipeline {
+    agent any
+
+    environment {
+        // 通过初始化脚本解析ENV_PORT，分为部署环境以及所需的端口号
+        ENV_NAME = sh(
+            script: 'echo "${ENV_URL}" | cut -d"-" -f1',
+            returnStdout: true
+        ).trim()
+
+        NODE_PORT = sh(
+            script: 'echo "${ENV_URL}" | cut -d"-" -f2',
+            returnStdout: true
+        ).trim()
+        // 新增：根据分支动态设置命名空间
+        NAMESPACE = sh(
+            script: '''
+                if [ "${BRANCH_NAME}" = "uat" ]; then
+                    echo "cpyf-chis-zyjk-v2-uat"
+                else
+                    echo "cpyf-chis-zyjk-v2-test"
+                fi
+            ''',
+            returnStdout: true
+        ).trim()
+        K8S_SERVER = '10.88.99.14'
+        REMOTE_DIR = '/home/k8s/cpyf-chis-zyjk-v2/web/'
+        SSH_CREDS = credentials('2efa5014-1c4f-4944-881d-c7c3bdd0be2b') // Jenkins中配置的SSH凭证
+    }
+
+
+    stages {
+        // stage('拉取代码') {
+        //     steps {
+        //         checkout scmGit(branches: [[name: '*${BRANCH_NAME}_${TAG}']], extensions: [], gitTool: 'Default', userRemoteConfigs: [[credentialsId: "${git_auth}", url: 'http://10.88.99.112/DefaultCollection/%E8%81%8C%E4%B8%9A%E5%81%A5%E5%BA%B7Frame/_git/chis-zyjk-bigdata-web']])
+        //     }
+        // }
+
+        // stage('代码检查') {
+        //     tools {
+        //         jdk 'jdk17'
+        //         nodejs 'nodejs20'
+        //     }
+
+        //     steps{
+        //         script {
+        //             //引入SonarQubeScanner工具,jenkins中tools设置的Sonarqube scanner工具名称
+        //             scannerHome = tool 'sonar-scanner'
+        //         }
+        //         //引入SonarQube的服务器环境，sonarqube-server为Jenkins中system中设置的Sonarqube server的名称
+        //         withSonarQubeEnv('sonarqube-server') {
+        //             sh "${scannerHome}/bin/sonar-scanner"
+        //         }
+        //     }
+        // }
+        // 直接替换config.josn文件
+        // stage('替换后端地址') {
+        //      steps {
+        //          script{
+        //                 // 对特殊字符进行转义
+        //                 def escapedUrl = BASE_URL.replaceAll(/\+/, '\\\\+').replaceAll(/\//, '\\\\/')
+
+        //                 // 使用 sed 替换
+        //                 sh """
+        //                     sed -i 's|\"BASE_URL\":.*|\"BASE_URL\":\"${escapedUrl}\"|' public/config.json
+        //                 """
+
+        //                 // 验证替换结果
+        //                 sh "cat public/config.json"
+        //          }
+        //      }
+        //  }
+        stage('构建镜像') {
+            steps {
+                script {
+                    def logPath = "/volume1/k8s-nfs/cpyf-chis-zyjk-v2/logs/${BRANCH_NAME}/${ENV_NAME}"
+                    def configPath = "/volume1/k8s-nfs/cpyf-chis-zyjk-v2/config/${BRANCH_NAME}/${ENV_NAME}/${project}"
+
+                    // 1. 构建Docker镜像
+                    //def image = docker.build("${project}:${tag}")
+                    // 2. 在推送前重新打tag：
+                    sh """
+                        docker build -t ${harbor_url}/cpyf-chis-zyjk-v2/${harbor_project_name}/${project}:${TAG} \\
+                        -f build/Dockerfile .
+                        """
+                    // 3. 推送镜像到Harbor
+                    withCredentials([usernamePassword(
+                        credentialsId: "${harbor_auth}",
+                        usernameVariable: 'HARBOR_USER',
+                        passwordVariable: 'HARBOR_PASSWORD'
+                    )]) {
+                    sh """
+                        docker login -u \$HARBOR_USER -p \$HARBOR_PASSWORD ${harbor_url}
+                        docker push ${harbor_url}/cpyf-chis-zyjk-v2/${harbor_project_name}/${project}:${TAG}
+                        """
+                    // 4. 替换YAML文件中的标签、镜像、挂载的日志地址、挂载的配置地址
+                    sh """
+                        sed -i 's|environment: .*|environment: ${ENV_NAME}|g' build/${project}-k8s.yml
+                        sed -i 's|${project}|${project}-${BRANCH_NAME}-${ENV_NAME}|g' build/${project}-k8s.yml
+                        sed -i 's|image: .*|image: ${harbor_url}/cpyf-chis-zyjk-v2/${harbor_project_name}/${project}:${TAG}|g' build/${project}-k8s.yml
+                        sed -i '/nodePort:/,/nodePort:/ s|nodePort: .*|nodePort: ${NODE_PORT}|' build/${project}-k8s.yml
+                        sed -i 's|namespace: .*|namespace: ${NAMESPACE}|g' build/${project}-k8s.yml
+                        sed -i '/^spec:/,/^---/ {/nfs:/,/server:/ s|path: /volume1/k8s-nfs/cpyf-chis-zyjk-v2/logs|path: '"${logPath}"'|}' build/${project}-k8s.yml
+                        sed -i '/^spec:/,/^---/ {/nfs:/,/server:/ s|path: /volume1/k8s-nfs/cpyf-chis-zyjk-v2/config|path: '"${configPath}"'|}' build/${project}-k8s.yml
+                    """
+                    }
+
+                }
+            }
+        }
+        stage('部署镜像') {
+            steps {
+                script {
+                    def CONFIG_DIR = "/home/k8s/cpyf-chis-zyjk-v2/config/${BRANCH_NAME}/${ENV_NAME}/${project}"   // 基础项目配置文件存放路径
+                    // 4. 将部署文件上传到k8s的master节点
+                    sh """
+                        ssh -o StrictHostKeyChecking=no -i ${SSH_CREDS} root@${K8S_SERVER} "mkdir -p ${REMOTE_DIR} ${CONFIG_DIR}"
+                        scp -o StrictHostKeyChecking=no \
+                            -i ${SSH_CREDS} \
+                            build/${project}*-k8s.yml \
+                            root@${K8S_SERVER}:${REMOTE_DIR}
+                        scp -o StrictHostKeyChecking=no \\
+                            -i ${SSH_CREDS} \\
+                            build/config/${ENV_NAME}/config \\
+                            root@${K8S_SERVER}:${CONFIG_DIR}/
+                        echo "文件上传完成"
+
+                    """
+                    // 5. k8s进行项目部署
+                    sh """
+                        ssh -o StrictHostKeyChecking=no -i ${SSH_CREDS} root@${K8S_SERVER} "
+                            kubectl delete -f ${REMOTE_DIR}/${project}-k8s.yml --ignore-not-found || true
+                            kubectl apply -f ${REMOTE_DIR}/${project}-k8s.yml
+                        "
+
+                    """
+                    // 6.删除本地的镜像
+                    sh """
+                        docker rmi -f ${harbor_url}/cpyf-chis-zyjk-v2/${harbor_project_name}/${project}:${TAG} || true
+                        echo "镜像删除成功"
+
+                    """
+                }
+            }
+        }
+    }
+
+}
